@@ -90,3 +90,92 @@ def test_model_metadata_endpoint(service_token, artifact_dir, synthetic_csv, mon
     response = client.get("/v1/model", headers={"X-ML-Service-Token": service_token})
     assert response.status_code == 200
     assert response.json()["data"]["operatingMode"] == "synthetic_demo"
+
+
+def test_training_endpoint_requires_service_token(service_token, artifact_dir, monkeypatch):
+    monkeypatch.setenv("ML_ARTIFACT_DIR", str(artifact_dir))
+    from importlib import reload
+    import app.main as main
+
+    reload(main)
+    client = TestClient(main.app)
+
+    response = client.post("/v1/train", json={
+        "csv": "x" * 120,
+        "target": "outcome",
+        "target_definition": "Historical outcome within four weeks",
+        "features": ["attendance"],
+        "positive_label": "1",
+    })
+    assert response.status_code == 401
+
+
+def test_training_endpoint_rejects_duplicate_features(service_token, artifact_dir, monkeypatch):
+    monkeypatch.setenv("ML_ARTIFACT_DIR", str(artifact_dir))
+    from importlib import reload
+    import app.main as main
+
+    reload(main)
+    client = TestClient(main.app)
+
+    response = client.post(
+        "/v1/train",
+        headers={"X-ML-Service-Token": service_token},
+        json={
+            "csv": "x" * 120,
+            "target": "outcome",
+            "target_definition": "Historical outcome within four weeks",
+            "features": ["attendance", "attendance"],
+            "positive_label": "1",
+        },
+    )
+    assert response.status_code == 422
+
+
+def test_training_endpoint_stages_validated_model_without_activating(
+    service_token, artifact_dir, monkeypatch
+):
+    monkeypatch.setenv("ML_ARTIFACT_DIR", str(artifact_dir))
+    from importlib import reload
+    import app.main as main
+
+    reload(main)
+    captured = {}
+
+    def fake_train(args):
+        captured["args"] = args
+        return {
+            "modelVersion": "test-logistic-model",
+            "operatingMode": "validated_model",
+            "isSynthetic": False,
+            "features": ["attendance"],
+            "targetDefinition": args.target_definition,
+            "metrics": {"precision": 0.8, "recall": 0.7},
+            "candidateMetrics": {},
+            "dataQuality": {"rows": 40},
+            "probabilityCalibrated": False,
+            "disclaimer": "Staged model for controlled evaluation.",
+        }
+
+    monkeypatch.setattr(main, "train_model", fake_train)
+    client = TestClient(main.app)
+
+    response = client.post(
+        "/v1/train",
+        headers={"X-ML-Service-Token": service_token},
+        json={
+            "csv": "attendance,outcome\n" + ("80,0\n" * 40),
+            "target": "outcome",
+            "target_definition": "Historical outcome within four weeks",
+            "features": ["attendance"],
+            "positive_label": "1",
+        },
+    )
+
+    assert response.status_code == 200
+    body = response.json()["data"]
+    assert body["trainingStatus"] == "STAGED"
+    assert body["operatingMode"] == "validated_model"
+    assert body["isSynthetic"] is False
+    assert captured["args"].data_mode == "validated_model"
+    assert "training_runs" in str(captured["args"].output)

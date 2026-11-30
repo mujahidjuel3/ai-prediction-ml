@@ -7,17 +7,23 @@ from __future__ import annotations
 
 import hmac
 import logging
-from typing import Any
+import tempfile
+import uuid
+from argparse import Namespace
+from pathlib import Path
+from typing import Any, Literal
 
 import pandas as pd
 from fastapi import FastAPI, Header, HTTPException, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
+from pydantic import BaseModel, Field
 
-from app.config import OperatingMode, mode_disclaimer, operating_mode, service_token
+from app.config import OperatingMode, artifact_dir, mode_disclaimer, operating_mode, service_token
 from app.logging_config import configure_logging, log_extra
 from app.model_store import list_versions, load_model
 from app.schemas import PredictionInput
+from train import train as train_model
 
 configure_logging()
 logger = logging.getLogger("academic_sentinel_ml")
@@ -156,3 +162,92 @@ def predict(request: PredictionInput, x_ml_service_token: str | None = Header(de
         isSynthetic=is_synthetic,
     )
     return {"data": response}
+
+
+
+class TrainingRequest(BaseModel):
+    csv: str = Field(min_length=100, max_length=5_000_000)
+    target: str = Field(min_length=1, max_length=120)
+    target_definition: str = Field(min_length=20, max_length=500)
+    features: list[str] = Field(min_length=1, max_length=50)
+    positive_label: str = Field(min_length=1, max_length=80)
+    student_column: str | None = Field(default=None, max_length=120)
+    time_column: str | None = Field(default=None, max_length=120)
+    unique_key: list[str] = Field(default_factory=list, max_length=10)
+    test_size: float = Field(default=0.2, ge=0.1, le=0.4)
+    seed: int = Field(default=2026, ge=1, le=999999)
+    data_mode: Literal["validated_model"] = "validated_model"
+
+
+@app.post("/v1/train")
+def train_endpoint(
+    request: TrainingRequest,
+    x_ml_service_token: str | None = Header(default=None),
+) -> dict[str, Any]:
+    require_service_token(x_ml_service_token)
+
+    if len(request.csv.encode("utf-8")) > 5_000_000:
+        raise HTTPException(status_code=413, detail="CSV exceeds the 5 MB limit")
+
+    if len(request.features) != len(set(request.features)):
+        raise HTTPException(status_code=422, detail="Feature names must be unique")
+
+    run_id = uuid.uuid4().hex
+    output_dir = artifact_dir() / "training_runs" / run_id
+
+    try:
+        with tempfile.TemporaryDirectory(prefix="academic-sentinel-") as temp_dir:
+            csv_path = Path(temp_dir) / "dataset.csv"
+            csv_path.write_text(request.csv, encoding="utf-8-sig")
+
+            args = Namespace(
+                csv=csv_path,
+                target=request.target,
+                target_definition=request.target_definition,
+                features=",".join(request.features),
+                positive_label=request.positive_label,
+                student_column=request.student_column,
+                time_column=request.time_column,
+                unique_key=",".join(request.unique_key) or None,
+                output=output_dir,
+                seed=request.seed,
+                test_size=request.test_size,
+                data_mode=request.data_mode,
+                i_confirm_university_approvals=False,
+            )
+
+            metadata = train_model(args)
+
+        log_extra(
+            logger,
+            logging.INFO,
+            "model_training_staged",
+            modelVersion=metadata["modelVersion"],
+            operatingMode=metadata["operatingMode"],
+            runId=run_id,
+        )
+
+        return {
+            "data": {
+                "trainingStatus": "STAGED",
+                "modelVersion": metadata["modelVersion"],
+                "operatingMode": metadata["operatingMode"],
+                "isSynthetic": metadata["isSynthetic"],
+                "features": metadata["features"],
+                "targetDefinition": metadata["targetDefinition"],
+                "metrics": metadata["metrics"],
+                "candidateMetrics": metadata["candidateMetrics"],
+                "dataQuality": metadata["dataQuality"],
+                "probabilityCalibrated": metadata["probabilityCalibrated"],
+                "disclaimer": metadata["disclaimer"],
+            }
+        }
+
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except Exception as exc:
+        log_extra(logger, logging.ERROR, "model_training_failed", runId=run_id, error=str(exc))
+        raise HTTPException(
+            status_code=500,
+            detail={"code": "MODEL_TRAINING_FAILED", "message": "Training failed; inspect ML service logs."},
+        ) from exc
