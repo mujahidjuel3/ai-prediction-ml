@@ -176,7 +176,7 @@ class TrainingRequest(BaseModel):
     unique_key: list[str] = Field(default_factory=list, max_length=10)
     test_size: float = Field(default=0.2, ge=0.1, le=0.4)
     seed: int = Field(default=2026, ge=1, le=999999)
-    data_mode: Literal["validated_model"] = "validated_model"
+    data_mode: Literal["synthetic_demo", "validated_model"] = "validated_model"
 
 
 @app.post("/v1/train")
@@ -230,7 +230,13 @@ def train_endpoint(
         return {
             "data": {
                 "trainingStatus": "STAGED",
+                "runId": run_id,
                 "modelVersion": metadata["modelVersion"],
+                "modelSha256": metadata["modelSha256"],
+                "dataSha256": metadata["dataSha256"],
+                "trainRows": metadata["trainRows"],
+                "testRows": metadata["testRows"],
+                "artifactVersionDir": metadata["artifactVersionDir"],
                 "operatingMode": metadata["operatingMode"],
                 "isSynthetic": metadata["isSynthetic"],
                 "features": metadata["features"],

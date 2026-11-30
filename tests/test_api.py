@@ -146,6 +146,11 @@ def test_training_endpoint_stages_validated_model_without_activating(
         captured["args"] = args
         return {
             "modelVersion": "test-logistic-model",
+            "modelSha256": "a" * 64,
+            "dataSha256": "b" * 64,
+            "trainRows": 32,
+            "testRows": 8,
+            "artifactVersionDir": "training_runs/test/versions/test-logistic-model",
             "operatingMode": "validated_model",
             "isSynthetic": False,
             "features": ["attendance"],
@@ -179,3 +184,58 @@ def test_training_endpoint_stages_validated_model_without_activating(
     assert body["isSynthetic"] is False
     assert captured["args"].data_mode == "validated_model"
     assert "training_runs" in str(captured["args"].output)
+
+
+def test_training_endpoint_stages_synthetic_demo_without_activating(
+    service_token, artifact_dir, monkeypatch
+):
+    monkeypatch.setenv("ML_ARTIFACT_DIR", str(artifact_dir))
+    from importlib import reload
+    import app.main as main
+
+    reload(main)
+    captured = {}
+
+    def fake_train(args):
+        captured["args"] = args
+        return {
+            "modelVersion": "demo-logistic-model",
+            "modelSha256": "a" * 64,
+            "dataSha256": "b" * 64,
+            "trainRows": 80,
+            "testRows": 20,
+            "artifactVersionDir": "training_runs/demo/versions/demo-logistic-model",
+            "operatingMode": "synthetic_demo",
+            "isSynthetic": True,
+            "features": ["attendance"],
+            "targetDefinition": args.target_definition,
+            "metrics": {"precision": 0.8},
+            "candidateMetrics": {},
+            "dataQuality": {"rows": 100},
+            "probabilityCalibrated": False,
+            "disclaimer": "Synthetic demo only. Not an actual student risk assessment.",
+        }
+
+    monkeypatch.setattr(main, "train_model", fake_train)
+    client = TestClient(main.app)
+
+    response = client.post(
+        "/v1/train",
+        headers={"X-ML-Service-Token": service_token},
+        json={
+            "csv": "attendance,outcome\n" + ("80,0\n" * 50) + ("40,1\n" * 50),
+            "target": "outcome",
+            "target_definition": "Synthetic demo fixture for pipeline testing",
+            "features": ["attendance"],
+            "positive_label": "1",
+            "data_mode": "synthetic_demo",
+        },
+    )
+
+    assert response.status_code == 200
+    body = response.json()["data"]
+    assert body["trainingStatus"] == "STAGED"
+    assert body["isSynthetic"] is True
+    assert body["operatingMode"] == "synthetic_demo"
+    assert body["modelSha256"] == "a" * 64
+    assert captured["args"].data_mode == "synthetic_demo"
