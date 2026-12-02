@@ -22,7 +22,15 @@ from pydantic import BaseModel, Field
 from app.config import OperatingMode, artifact_dir, mode_disclaimer, operating_mode, service_token
 from app.logging_config import configure_logging, log_extra
 from app.model_store import list_versions, load_model
-from app.schemas import PredictionInput
+from app.institutional import (
+    TARGET_IDS,
+    activation_requested,
+    assess_sources,
+    governance,
+    unavailable_prediction,
+    workspace_source_counts,
+)
+from app.schemas import InstitutionalPredictInput, PredictionInput
 from train import train as train_model
 
 configure_logging()
@@ -257,3 +265,41 @@ def train_endpoint(
             status_code=500,
             detail={"code": "MODEL_TRAINING_FAILED", "message": "Training failed; inspect ML service logs."},
         ) from exc
+
+
+def institutional_report() -> dict[str, Any]:
+    report = assess_sources(workspace_source_counts(Path(__file__).resolve().parents[2]))
+    report["governance"] = governance(report, activation_requested())
+    report["disclaimer"] = "No institutional probability is available. Missing labels are not invented, and training does not activate a model."
+    return report
+
+
+@app.get("/v1/institutional/readiness")
+def institutional_readiness(x_ml_service_token: str | None = Header(default=None)) -> dict[str, Any]:
+    require_service_token(x_ml_service_token)
+    return {"data": institutional_report()}
+
+
+@app.post("/v1/institutional/predict")
+def institutional_predict(request: InstitutionalPredictInput, x_ml_service_token: str | None = Header(default=None)) -> dict[str, Any]:
+    require_service_token(x_ml_service_token)
+    report = institutional_report()
+    selected = [request.predictionTarget] if request.predictionTarget else list(TARGET_IDS)
+    missing = {item["predictionTarget"]: item["missing"] for item in report["targets"]}
+    predictions = [
+        unavailable_prediction(target, request.studentId, missing.get(target, ["validated historical labels"]))
+        for target in selected
+    ]
+    log_extra(logger, logging.INFO, "institutional_prediction_unavailable", targetCount=len(predictions))
+    return {"data": {"modelStatus": report["modelStatus"], "predictions": predictions, "disclaimer": report["disclaimer"]}}
+
+
+@app.post("/v1/institutional/train")
+def institutional_train(x_ml_service_token: str | None = Header(default=None)) -> JSONResponse:
+    require_service_token(x_ml_service_token)
+    report = institutional_report()
+    log_extra(logger, logging.INFO, "institutional_training_refused", modelStatus=report["modelStatus"])
+    return JSONResponse(
+        status_code=409,
+        content={"detail": {"code": "INSUFFICIENT_DATA", "message": "Institutional training is blocked until validated later-term labels exist.", "targets": report["targets"]}},
+    )

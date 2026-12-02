@@ -3,7 +3,26 @@ from __future__ import annotations
 
 from typing import Any
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
+
+
+class InstitutionalPredictInput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    studentId: str = Field(min_length=1, max_length=80)
+    predictionTarget: str | None = None
+
+    @field_validator("predictionTarget")
+    @classmethod
+    def known_target(cls, value: str | None) -> str | None:
+        allowed = {
+            "next_semester_course_failure",
+            "academic_performance_decline",
+            "student_dropout_risk",
+            "future_gpa",
+        }
+        if value is not None and value not in allowed:
+            raise ValueError("Unknown prediction target")
+        return value
 
 
 class PredictionInput(BaseModel):
